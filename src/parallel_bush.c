@@ -728,7 +728,9 @@ static int coldSPDijkstraCount, coldSPTieCount, coldSPNegativeCount;
 
 void coldSPReset(void) {
     const char *env = getenv("TAPB_COLD_SP");
-    if (env == NULL || strcmp(env, "dijkstra") == 0) coldSPDijkstra = TRUE;
+    /* unset or empty (an exported-but-empty variable): the default */
+    if (env == NULL || env[0] == '\0' || strcmp(env, "dijkstra") == 0)
+        coldSPDijkstra = TRUE;
     else if (strcmp(env, "bf") == 0) coldSPDijkstra = FALSE;
     else fatalError("TAPB_COLD_SP must be dijkstra or bf, not '%s'", env);
     coldSPDijkstraCount = 0;

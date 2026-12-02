@@ -421,6 +421,11 @@ for _n, _net, _trips, _e in [
 case("init_ChicagoRegional_2class_cold", "ChicagoRegional_net.txt",
      ["ChicagoRegional_h2lo.txt", "ChicagoRegional_h2hi.txt"], None, 1e-4, 0,
      "init", large=True, extra=["<STORE BUSHES>"], empties=38)
+# An exported-but-empty TAPB_COLD_SP or TAPB_INIT_DUMP means unset: the run
+# succeeds, takes Dijkstra, and writes no dump.
+case("init_empty_env", "ChicagoSketch_net.txt", ["ChicagoSketch_trips.txt"],
+     None, 1e-4, 0, "init", extra=["<STORE BUSHES>"], empties=1,
+     empty_env=True)
 INIT_REF_ENV = {"TAPB_SERIAL_LOAD": "1", "TAPB_COLD_SP": "bf"}
 INIT_DUMP = "init_state.bin"
 
@@ -605,6 +610,19 @@ def check_init(a, c):
     (INIT_REF_ENV), `cmp` on the init-state dump, flows and (cold) bush
     file.  Returns the number of failures."""
     tag = "%-28s t=%-2d" % (c["name"], INIT_THREADS)
+    if c.get("empty_env"):
+        rd = os.path.join(a.work, "init-t%d" % INIT_THREADS, c["name"])
+        rc, _, log, _ = run(a.bin, c, rd, INIT_THREADS,
+                            env={"TAPB_COLD_SP": "", "TAPB_INIT_DUMP": ""})
+        bad = [] if rc == 0 else ["exit %d" % rc]
+        if not re.search(r"Cold bush shortest paths: Dijkstra", log):
+            bad.append("no Dijkstra line")
+        if "Init state dumped" in log:
+            bad.append("dumped")
+        print("%s %s TAPB_COLD_SP=\"\" TAPB_INIT_DUMP=\"\": %s" % (
+            "FAIL" if bad else "ok  ", tag,
+            "; ".join(bad) or "ran, Dijkstra, no dump (empty = unset)"))
+        return 1 if bad else 0
     warm = "<WARM START>" in c["extra"]
     seed = None
     if warm:

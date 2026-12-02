@@ -338,13 +338,13 @@ void diagReportCycle(int origin, network_type *network, bushes_type *bushes,
  * per active origin of the current batch its pred[] and bushOrder[] rows,
  * its merge count and, per merge, numApproaches, SPlink, LPlink, approach[]
  * and approachFlow[].  A flows file prints six decimals; this is every bit.
- * Unset (the default), it does nothing.
+ * Unset or empty (the default), it does nothing.
  */
 static void dumpInitState(network_type *network, bushes_type *bushes) {
     const char *path = getenv("TAPB_INIT_DUMP");
     int ij, origin, m;
     FILE *f;
-    if (path == NULL) return;
+    if (path == NULL || path[0] == '\0') return; /* unset or empty: off */
     f = fopen(path, "wb");
     if (f == NULL) fatalError("TAPB_INIT_DUMP: cannot open %s", path);
     for (ij = 0; ij < network->numArcs; ij++) {

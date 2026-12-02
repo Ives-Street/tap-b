@@ -1361,8 +1361,8 @@ Cold bush shortest paths: Dijkstra 4851 origins; Bellman-Ford 18 (tied tree 18, 
 ```
 
 **Off switch.** `TAPB_COLD_SP=bf` restores Bellman-Ford for every origin
-(the line then reads `Bellman-Ford (TAPB_COLD_SP=bf)`); any value other
-than `bf` or `dijkstra` is refused. The serial build and `<SERIAL BUSH
+(the line then reads `Bellman-Ford (TAPB_COLD_SP=bf)`); unset or empty
+means `dijkstra`, and any other value is refused. The serial build and `<SERIAL BUSH
 INIT>` keep upstream's serial loop, Bellman-Ford throughout.
 
 **Evidence.** The full comparison, on the Washington DC calibration
@@ -1389,11 +1389,14 @@ origin, 256.6 s worst) puts it at tens of minutes regardless.
 per arc `flow`, `classFlow[]`, `cost`, `der`; the serial scratch rows; per
 active origin `pred[]`, `bushOrder[]`, merge count and, per merge,
 `numApproaches`, `SPlink`, `LPlink`, `approach[]`, `approachFlow[]`. A flows
-file prints six decimals; this is every bit. Unset, it does nothing. It is
+file prints six decimals; this is every bit. Unset or empty, it does
+nothing. It is
 its own commit (cfefcfa) on top of a6b58e0, so a reference build with the
 hook and neither speed-up exists.
 
-`make check` gains nine kind-"init" cases (`run_check.py`): ChicagoSketch,
+`make check` gains ten kind-"init" cases: `init_empty_env` runs with
+`TAPB_COLD_SP=""` and `TAPB_INIT_DUMP=""` exported and must succeed, take
+Dijkstra and write no dump (e332689 exited 1 on it); and nine (`run_check.py`): ChicagoSketch,
 Barcelona, tolled SiouxFalls 3-class and Anaheim2 (34 of 38 class-2 origins
 empty), each cold and warm from a solved bush file (cold trees have no
 merges; the warm cases exercise rectify's merge branch), plus
