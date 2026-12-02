@@ -329,6 +329,53 @@ void diagReportCycle(int origin, network_type *network, bushes_type *bushes,
  * Arguments are pointers to a network, and to a struct of algorithm
  * parameters. 
  */
+/*
+ * IVES FORK: dumpInitState -- a test hook for the initialisation speed-ups
+ * (IVES-FORK.md 20-21).  With TAPB_INIT_DUMP=<file> set, the state
+ * initializeAlgorithmB leaves behind is written raw, in native byte order,
+ * so two builds' initialisations can be compared with cmp: per arc its flow,
+ * classFlow[], cost and der; the serial scratch flow[] and nodeFlow[]; then
+ * per active origin of the current batch its pred[] and bushOrder[] rows,
+ * its merge count and, per merge, numApproaches, SPlink, LPlink, approach[]
+ * and approachFlow[].  A flows file prints six decimals; this is every bit.
+ * Unset (the default), it does nothing.
+ */
+static void dumpInitState(network_type *network, bushes_type *bushes) {
+    const char *path = getenv("TAPB_INIT_DUMP");
+    int ij, origin, m;
+    FILE *f;
+    if (path == NULL) return;
+    f = fopen(path, "wb");
+    if (f == NULL) fatalError("TAPB_INIT_DUMP: cannot open %s", path);
+    for (ij = 0; ij < network->numArcs; ij++) {
+        arc_type *a = &network->arcs[ij];
+        fwrite(&a->flow, sizeof(double), 1, f);
+        fwrite(a->classFlow, sizeof(double), network->numClasses, f);
+        fwrite(&a->cost, sizeof(double), 1, f);
+        fwrite(&a->der, sizeof(double), 1, f);
+    }
+    fwrite(bushes->flow, sizeof(double), network->numArcs, f);
+    fwrite(bushes->nodeFlow, sizeof(double), network->numNodes, f);
+    for (origin = 0; origin < network->batchSize; origin++) {
+        if (network->isActive[origin] == FALSE) continue;
+        fwrite(bushes->pred[origin], sizeof(int), network->numNodes, f);
+        fwrite(bushes->bushOrder[origin], sizeof(int), network->numNodes, f);
+        fwrite(&bushes->numMerges[origin], sizeof(int), 1, f);
+        for (m = 0; m < bushes->numMerges[origin]; m++) {
+            merge_type *merge = bushes->merges[origin][m];
+            fwrite(&merge->numApproaches, sizeof(int), 1, f);
+            fwrite(&merge->SPlink, sizeof(int), 1, f);
+            fwrite(&merge->LPlink, sizeof(int), 1, f);
+            fwrite(merge->approach, sizeof(int), merge->numApproaches, f);
+            fwrite(merge->approachFlow, sizeof(double), merge->numApproaches,
+                   f);
+        }
+    }
+    if (ferror(f) || fclose(f) != 0)
+        fatalError("TAPB_INIT_DUMP: error writing %s", path);
+    displayMessage(LOW_NOTIFICATIONS, "Init state dumped to %s\n", path);
+}
+
 void AlgorithmB(network_type *network, algorithmBParameters_type *parameters) {
 #if PARALLELISM
     pthread_mutex_init(&shift_lock, NULL);
@@ -372,6 +419,7 @@ void AlgorithmB(network_type *network, algorithmBParameters_type *parameters) {
         (double)(initTock.tv_sec - initTick.tv_sec)
             + (initTock.tv_nsec - initTick.tv_nsec) / 1e9,
         ((double)(clock() - stopTime)) / CLOCKS_PER_SEC);
+    dumpInitState(network, bushes); /* IVES FORK: TAPB_INIT_DUMP */
     if(parameters->calculateBeckmann == TRUE)
         displayMessage(DEBUG, "Initial Beckmann: %f\n", BeckmannFunction(network));
 
