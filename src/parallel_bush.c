@@ -693,6 +693,155 @@ void classUpdate_par(int hi, int class, double shift,  network_type *network) {
 }
 
 /*
+ * IVES FORK: Dijkstra for the cold initial bush (IVES-FORK.md 21).
+ *
+ * The initial bush is each origin's shortest-path tree under its class's
+ * fixed costs.  arcIndexBellmanFord builds it with Pape's deque, whose
+ * front-requeue rule is exponential in the worst case: on Washington DC
+ * (149k nodes) it popped 168 x the node count per origin on average and up to
+ * 256 s for one origin.  With non-negative costs a binary-heap Dijkstra gives
+ * the same labels in one pop per node.
+ *
+ * The same labels: both compute, per node, the least float sum of arc costs
+ * (added left to right) over paths that pass through only the origin and
+ * through nodes.  For Bellman-Ford that is its fixed point; for Dijkstra it
+ * holds because float addition of a non-negative cost never decreases a
+ * label and is monotone in it.  The same tree is not automatic: each
+ * algorithm's final backarc into j is *some* arc i -> j with label[i] + c ==
+ * label[j] and an expandable tail, and which one, when there are several,
+ * depends on scan order.  So after the Dijkstra pass every arc is checked;
+ * if any node has a second such tight arc, the tree is not determined by
+ * the labels and the origin is rebuilt by arcIndexBellmanFord.  Where every
+ * node has exactly one, both algorithms must return it: the same tree,
+ * whatever the queue discipline.  A negative or NaN cost met during the pass
+ * also hands the origin to Bellman-Ford, with a warning, since Dijkstra's
+ * labels would not be shortest.
+ *
+ * TAPB_COLD_SP=bf restores Bellman-Ford for every origin.
+ */
+#define COLD_SP_OK 0
+#define COLD_SP_TIE 1
+#define COLD_SP_NEGATIVE 2
+
+static bool coldSPDijkstra = TRUE;
+static int coldSPDijkstraCount, coldSPTieCount, coldSPNegativeCount;
+
+void coldSPReset(void) {
+    const char *env = getenv("TAPB_COLD_SP");
+    if (env == NULL || strcmp(env, "dijkstra") == 0) coldSPDijkstra = TRUE;
+    else if (strcmp(env, "bf") == 0) coldSPDijkstra = FALSE;
+    else fatalError("TAPB_COLD_SP must be dijkstra or bf, not '%s'", env);
+    coldSPDijkstraCount = 0;
+    coldSPTieCount = 0;
+    coldSPNegativeCount = 0;
+}
+
+void coldSPReport(void) {
+    if (coldSPDijkstra == FALSE) {
+        displayMessage(LOW_NOTIFICATIONS, "Cold bush shortest paths: "
+                       "Bellman-Ford (TAPB_COLD_SP=bf)\n");
+        return;
+    }
+    displayMessage(LOW_NOTIFICATIONS, "Cold bush shortest paths: Dijkstra "
+                   "%d origins; Bellman-Ford %d (tied tree %d, negative "
+                   "cost %d)\n", coldSPDijkstraCount,
+                   coldSPTieCount + coldSPNegativeCount, coldSPTieCount,
+                   coldSPNegativeCount);
+}
+
+static int coldBushDijkstra(int origin, double *label, int *backarc,
+                            network_type *network) {
+    int i, j, u, h, ij, lastNode, numNodes = network->numNodes;
+    long size = 0, cap = (long) network->numArcs + 1, k, c;
+    double key, tempLabel, cost;
+    arcListElt *curArc;
+    /* lazy-deletion heap: a node is pushed once per improvement, i.e. at most
+     * once per arc scanned, and each arc is scanned at most once */
+    double *heapKey = newVector(cap, double);
+    int *heapNode = newVector(cap, int);
+    declareVector(bool, settled, numNodes);
+
+    for (j = 0; j < numNodes; j++) {
+        label[j] = INFINITY;
+        backarc[j] = NO_PATH_EXISTS;
+        settled[j] = FALSE;
+    }
+    label[origin] = 0;
+    heapKey[0] = 0;
+    heapNode[0] = origin;
+    size = 1;
+
+    while (size > 0) {
+        key = heapKey[0];
+        u = heapNode[0];
+        size--; /* sift the last entry down from the root */
+        lastNode = heapNode[size];
+        tempLabel = heapKey[size];
+        k = 0;
+        for (;;) {
+            c = 2 * k + 1;
+            if (c >= size) break;
+            if (c + 1 < size && heapKey[c + 1] < heapKey[c]) c++;
+            if (heapKey[c] >= tempLabel) break;
+            heapKey[k] = heapKey[c];
+            heapNode[k] = heapNode[c];
+            k = c;
+        }
+        heapKey[k] = tempLabel;
+        heapNode[k] = lastNode;
+
+        if (settled[u] == TRUE || key > label[u]) continue; /* stale */
+        settled[u] = TRUE;
+        /* a zone other than the origin is labelled, not passed through */
+        if (u != origin && u < network->firstThroughNode) continue;
+        for (curArc = network->nodes[u].forwardStar.head; curArc != NULL;
+             curArc = curArc->next) {
+            cost = curArc->arc->cost;
+            if (!(cost >= 0)) {
+                deleteVector(heapKey);
+                deleteVector(heapNode);
+                deleteVector(settled);
+                return COLD_SP_NEGATIVE;
+            }
+            tempLabel = label[u] + cost;
+            h = curArc->arc->head;
+            if (tempLabel < label[h]) {
+                label[h] = tempLabel;
+                backarc[h] = ptr2arc(network, curArc->arc);
+                if (size >= cap)
+                    fatalError("coldBushDijkstra: heap overflow at origin "
+                               "node %d", origin + 1);
+                k = size++; /* sift up */
+                while (k > 0) {
+                    c = (k - 1) / 2;
+                    if (heapKey[c] <= tempLabel) break;
+                    heapKey[k] = heapKey[c];
+                    heapNode[k] = heapNode[c];
+                    k = c;
+                }
+                heapKey[k] = tempLabel;
+                heapNode[k] = h;
+            }
+        }
+    }
+    deleteVector(heapKey);
+    deleteVector(heapNode);
+    deleteVector(settled);
+
+    /* uniqueness: a second tight arc into any node leaves the tree to scan
+     * order, so the caller rebuilds this origin with Bellman-Ford */
+    for (ij = 0; ij < network->numArcs; ij++) {
+        i = network->arcs[ij].tail;
+        h = network->arcs[ij].head;
+        if (h == origin || ij == backarc[h]) continue;
+        if (i != origin && i < network->firstThroughNode) continue;
+        if (label[i] == INFINITY) continue;
+        if (label[i] + network->arcs[ij].cost == label[h]) return COLD_SP_TIE;
+    }
+    return COLD_SP_OK;
+}
+
+/*
  * IVES FORK: initialBushShortestPath_par -- the per-origin half of the pooled
  * initializeBushesB (bush.c).  Identical to initialBushShortestPath except that
  * the shortest-path labels go into a SPcost_par row rather than the single
@@ -714,9 +863,28 @@ void initialBushShortestPath_par(int origin, network_type *network,
     const int t = thpool_worker_id; /* IVES FORK: scratch row, IVES-FORK.md 16 */
     int ij, originNode = origin2node(network, origin);
 
-    arcIndexBellmanFord(originNode, bushes->SPcost_par[t],
-                        bushes->pred[origin], network,
-                        parameters->SPQueueDiscipline);
+    /* IVES FORK: Dijkstra where it provably gives the same tree
+     * (IVES-FORK.md 21), else upstream's Bellman-Ford */
+    int sp = IS_MISSING; /* Dijkstra not tried */
+    if (coldSPDijkstra == TRUE) {
+        sp = coldBushDijkstra(originNode, bushes->SPcost_par[t],
+                              bushes->pred[origin], network);
+        if (sp == COLD_SP_OK) {
+            __sync_fetch_and_add(&coldSPDijkstraCount, 1);
+        } else if (sp == COLD_SP_TIE) {
+            __sync_fetch_and_add(&coldSPTieCount, 1);
+        } else if (__sync_fetch_and_add(&coldSPNegativeCount, 1) == 0) {
+            displayMessage(LOW_NOTIFICATIONS, "Warning: negative or NaN arc "
+                           "cost in the initial bush for origin %d; "
+                           "Bellman-Ford builds it (and any others)\n",
+                           origin + 1);
+        }
+    }
+    if (sp != COLD_SP_OK) {
+        arcIndexBellmanFord(originNode, bushes->SPcost_par[t],
+                            bushes->pred[origin], network,
+                            parameters->SPQueueDiscipline);
+    }
     for (ij = 0; ij < network->numNodes; ij++) {
         if (ij != originNode && bushes->pred[origin][ij] == IS_MISSING) {
             fatalError("Cannot find initial connected bush for origin %d "

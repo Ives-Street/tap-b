@@ -1854,6 +1854,7 @@ static void initializeMissingBushes(network_type *network, bushes_type *bushes,
              && parameters->topologicalOrder == &genericTopologicalOrder;
     struct thread_args *args = newVector(network->batchSize,
                                          struct thread_args);
+    coldSPReset(); /* IVES FORK 21 */
 #endif
     for (origin = 0; origin < network->batchSize; origin++) {
         if (outOfOrigins(network, origin) == TRUE) break;
@@ -1890,6 +1891,9 @@ static void initializeMissingBushes(network_type *network, bushes_type *bushes,
     displayMessage(LOW_NOTIFICATIONS, "Warm start: built %d bushes cold "
                    "(%s; origins not in the bush file)\n", nBuilt,
                    pooled == TRUE ? "pooled" : "serial");
+#ifdef PARALLELISM
+    if (pooled == TRUE) coldSPReport();
+#endif
 }
 
 /*
@@ -1944,6 +1948,7 @@ void initializeBushesB(network_type *network, bushes_type *bushes,
         struct thread_args *args =
             newVector(network->batchSize, struct thread_args);
         int nQueued = 0;
+        coldSPReset(); /* IVES FORK 21 */
         for (origin = 0; origin < network->batchSize; origin++) {
             if (outOfOrigins(network, origin) == TRUE) break;
             c = origin2class(network, origin);
@@ -1969,6 +1974,7 @@ void initializeBushesB(network_type *network, bushes_type *bushes,
         /* prove-it-fired line: absent from a log means the serial loop ran */
         displayMessage(LOW_NOTIFICATIONS,
                        "Parallel bush init engaged (%d origins)\n", nQueued);
+        coldSPReport();
         return;
     }
 #endif

@@ -41,6 +41,10 @@ void checkScratchRow(bushes_type *bushes); /* IVES FORK */
 void initialBushShortestPath_par(int origin, network_type *network,
                                  bushes_type *bushes,
                                  algorithmBParameters_type *parameters);
+/* IVES FORK: cold-bush Dijkstra switch and counters (IVES-FORK.md 21);
+ * reset before a pooled build is dispatched, report after it drains */
+void coldSPReset(void);
+void coldSPReport(void);
 
 /* Parallized main Algorithm B helper functions */
 void updateBushB_par(int origin, network_type *network, bushes_type *bushes,
