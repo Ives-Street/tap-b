@@ -35,6 +35,11 @@ fixtures of test/make_fixtures.py, and checks:
                 thread with the run they must reproduce ("same"); and
                 malformed files tap-b must refuse ("reject": nonzero exit and
                 the expected message).
+  init          (IVES-FORK.md 20-21) initialisation only, at 4 threads,
+                default against TAPB_SERIAL_LOAD=1 TAPB_COLD_SP=bf (the
+                stock loading loop and Bellman-Ford): `cmp` on the
+                TAPB_INIT_DUMP state, the flows file and, cold, the stored
+                bush file; the paths' markers must print.
 
 The goldens were generated once by the shared binary that predates the
 multi-class work (md5 a68c72f066aa9e019f273ea9ef711774, tap-b @3837de3) with
@@ -384,6 +389,42 @@ for _bad, _msg in [
          class_toll="SiouxFalls_ct_bad_%s.txt" % _bad, expect=_msg)
 
 
+# Initialisation speed-ups (IVES-FORK.md 20-21), kind "init".  Pooled flow
+# loading and the cold-bush Dijkstra must leave exactly the state the stock
+# paths leave.  Each case runs initialisation only (<MAX ITERATIONS> 0) twice
+# at INIT_THREADS threads -- default, and with TAPB_SERIAL_LOAD=1
+# TAPB_COLD_SP=bf (the stock loading loop and Bellman-Ford) -- and `cmp`s
+# the TAPB_INIT_DUMP state (every arc flow, class flow, cost and der, the
+# scratch rows, every bush's pred, order and merges), the flows file and,
+# cold, the stored bush file.  Initialisation is deterministic at any thread
+# count (per-origin trees; the pooled loading keeps the serial order of
+# additions per arc), so these run at 4 threads, where a block holds several
+# origins; the 1-thread goldens above cover the rest.  The markers must
+# print, so a path that silently fell back to the stock one cannot pass.
+# Cold bushes are trees (no merges); the warm cases load a solved bush file,
+# so rectify's merge branch is exercised too.
+INIT_THREADS = 4
+for _n, _net, _trips, _e in [
+        ("ChicagoSketch", "ChicagoSketch_net.txt", ["ChicagoSketch_trips.txt"],
+         1),
+        ("Barcelona", "Barcelona_net.txt", ["Barcelona_trips.txt"], 13),
+        ("SF_3class", SF, ["SiouxFalls_k_lo.txt", "SiouxFalls_k_hi.txt",
+                           "SiouxFalls_k_free.txt"], 0),
+        ("Anaheim2", "Anaheim2_net.tntp", ["Anaheim2_trips1.tntp",
+                                           "Anaheim2_trips2.tntp"], 34)]:
+    case("init_%s_cold" % _n, _net, _trips, None, 1e-4, 0, "init",
+         extra=["<STORE BUSHES>"], empties=_e)
+    case("init_%s_warm" % _n, _net, _trips, None, 1e-4, 0, "init",
+         extra=["<WARM START>"], empties=_e,
+         seed_run=spec("init_%s_seed" % _n, _net, _trips, None, 1e-4, 300,
+                       "seed", extra=["<STORE BUSHES>"], empties=_e))
+case("init_ChicagoRegional_2class_cold", "ChicagoRegional_net.txt",
+     ["ChicagoRegional_h2lo.txt", "ChicagoRegional_h2hi.txt"], None, 1e-4, 0,
+     "init", large=True, extra=["<STORE BUSHES>"], empties=38)
+INIT_REF_ENV = {"TAPB_SERIAL_LOAD": "1", "TAPB_COLD_SP": "bf"}
+INIT_DUMP = "init_state.bin"
+
+
 def locate(fname):
     for d in (DATA, NET):
         p = os.path.join(d, fname)
@@ -432,15 +473,17 @@ def write_run(c, rundir, threads, vehlen=False):
 BUSH = "batch0.bin"  # <BATCH STEM> default, one batch
 
 
-def run(binary, c, rundir, threads, vehlen=False, seed=None):
-    """seed: a bush file to warm-start from, copied in as the run's own."""
+def run(binary, c, rundir, threads, vehlen=False, seed=None, env=None):
+    """seed: a bush file to warm-start from, copied in as the run's own.
+    env: extra environment variables for tap-b."""
     write_run(c, rundir, threads, vehlen)
     if seed:
         shutil.copyfile(seed, os.path.join(rundir, BUSH))
     t0 = time.time()
     with open(os.path.join(rundir, "log.txt"), "w") as log:
         rc = subprocess.call([binary, "params.txt"], cwd=rundir, stdout=log,
-                             stderr=subprocess.STDOUT)
+                             stderr=subprocess.STDOUT,
+                             env=dict(os.environ, **(env or {})))
     wall = time.time() - t0
     log = open(os.path.join(rundir, "log.txt")).read()
     its = re.findall(r"Iteration (\d+):(?: est\.)? gap ([0-9.eE+-]+)", log)
@@ -557,6 +600,64 @@ def check_warm(a, c, rd, log, tag, info):
     return 0 if ok else 1
 
 
+def check_init(a, c):
+    """kind "init": initialisation only, default vs the stock paths
+    (INIT_REF_ENV), `cmp` on the init-state dump, flows and (cold) bush
+    file.  Returns the number of failures."""
+    tag = "%-28s t=%-2d" % (c["name"], INIT_THREADS)
+    warm = "<WARM START>" in c["extra"]
+    seed = None
+    if warm:
+        seed, err = warm_seed(a.bin, c, a.work)
+        if err:
+            print("FAIL %s %s" % (tag, err))
+            return 1
+    out = {}
+    for arm, env in [("new", {}), ("ref", INIT_REF_ENV)]:
+        rd = os.path.join(a.work, "init-t%d" % INIT_THREADS, c["name"], arm)
+        env = dict(env, TAPB_INIT_DUMP=INIT_DUMP)
+        rc, wall, log, _ = run(a.bin, c, rd, INIT_THREADS, seed=seed, env=env)
+        if rc != 0:
+            print("FAIL %s %s arm: tap-b exited %d" % (tag, arm, rc))
+            return 1
+        why = check_counter(c, log)
+        if why:
+            print("FAIL %s %s arm: %s" % (tag, arm, why))
+            return 1
+        out[arm] = (rd, log)
+    want = {"new": [r"Pooled flow loading engaged \(\d+ origins, %d per "
+                    r"block\)" % INIT_THREADS],
+            "ref": []}
+    refuse = {"new": [], "ref": [r"Pooled flow loading engaged"]}
+    if not warm:
+        want["new"].append(r"Cold bush shortest paths: Dijkstra \d+ origins")
+        want["ref"].append(r"Cold bush shortest paths: Bellman-Ford "
+                           r"\(TAPB_COLD_SP=bf\)")
+    for arm in ("new", "ref"):
+        log = out[arm][1]
+        bad = ["lacks /%s/" % e for e in want[arm] if not re.search(e, log)]
+        bad += ["has /%s/" % e for e in refuse[arm] if re.search(e, log)]
+        if bad:
+            print("FAIL %s %s arm log %s" % (tag, arm, "; ".join(bad)))
+            return 1
+    files = [("state", INIT_DUMP), ("flows", "flows.txt")]
+    if not warm:
+        files.append(("bushes", BUSH))
+    res = [(what,) + cmp_files(os.path.join(out["new"][0], f),
+                               os.path.join(out["ref"][0], f))
+           for what, f in files]
+    ok = all(r[1] for r in res)
+    m = re.search(r"Cold bush shortest paths: (.*)", out["new"][1])
+    print("%s %s %s vs stock loop%s: %s  (state %d bytes%s)" % (
+        "ok  " if ok else "FAIL", tag, "warm" if warm else "cold",
+        "" if warm else " + Bellman-Ford",
+        ", ".join("%s %s" % (w, "==" if same else "!= (" + o + ")")
+                  for w, same, o in res),
+        os.path.getsize(os.path.join(out["new"][0], INIT_DUMP)),
+        "; " + m.group(1) if m else ""))
+    return 0 if ok else 1
+
+
 def ident_golden(c, what):
     # the log extract is ".gaps": .gitignore ignores *.log
     return os.path.join(GOLDEN, "ident", "%s.%s" % (
@@ -642,6 +743,9 @@ def cmd_check(a):
     for c in selected(a):
         threads = 1 if c["kind"] != "oracle" or c.get("aec_guard") \
             else a.threads
+        if c["kind"] == "init":
+            fails += check_init(a, c)
+            continue
         rd = os.path.join(a.work, "check-t%d" % threads, c["name"])
         seed = None
         if c["kind"] == "warm":
@@ -815,7 +919,7 @@ def cmd_identity(a):
     extract; the new binary's counter line must print the case's empties."""
     fails = 0
     for c in selected(a):
-        if c["kind"] == "reject":
+        if c["kind"] in ("reject", "init"):  # init: its own A/B (check)
             continue
         if c["kind"] == "warm" and c.get("seed_run"):
             fails += identity_refuse_sparse(a, c)
