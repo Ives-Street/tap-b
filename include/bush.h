@@ -424,6 +424,9 @@ void pushBackFlowMerge(merge_type *merge, network_type *network,
 
 void rectifyMerge(int j, merge_type *merge, bushes_type *bushes);
 void rectifyBushFlows(int origin,network_type *network,bushes_type *bushes);
+void rectifyBushFlowsInto(int origin, network_type *network,
+                          bushes_type *bushes, double *flow,
+                          double *nodeFlow); /* IVES FORK 20 */
 void newtonFlowShift(int j, merge_type *merge, int origin,
                      network_type *network, bushes_type *bushes,
                      algorithmBParameters_type *parameters);

@@ -741,6 +741,129 @@ static void initializeMissingBushes(network_type *network, bushes_type *bushes,
                                     algorithmBParameters_type *parameters,
                                     const bool *loaded); /* IVES FORK 18 */
 
+#if PARALLELISM
+/*
+ * IVES FORK: pooled initial flow loading (IVES-FORK.md 20).
+ *
+ * initializeAlgorithmB's loading loop rectifies each active origin's bush
+ * into the serial scratch and adds that row into every arc's flow and
+ * classFlow, origin by origin -- serial, and on a Washington DC warm start
+ * 94 % of initialisation (41.8 of 44.6 s; 4,869 origins x 348k arcs).
+ *
+ * Here origins go in blocks of B (the pool's thread count), in ascending
+ * order.  Phase 1 rectifies the block's origins in parallel, each into its
+ * own slot row; rectifying one origin touches only that row and that
+ * origin's merges, so the order they finish in does not matter.  Phase 2
+ * splits the arcs into B contiguous chunks and adds the slot rows into each
+ * arc in ascending origin order.  Every arc therefore receives exactly the
+ * additions the serial loop makes -- each active origin's value, zeros
+ * included, in ascending origin order, to the same flow and classFlow[c]
+ * accumulators -- so the result is the same bits by construction, at any
+ * thread count.  Only the association across arcs changes, and nothing is
+ * summed across arcs.
+ *
+ * At the end the serial scratch holds the last active origin's rows, as the
+ * serial loop leaves it.  Slot rows cost B x (arcs + nodes) doubles while
+ * the loop runs (DC at 16 threads: 64 MB), freed after.
+ */
+struct loadArgs {
+    network_type *network;
+    bushes_type *bushes;
+    int origin;          /* phase 1 */
+    double *flow;
+    double *nodeFlow;
+    int lo, hi, numSlots; /* phase 2: arcs [lo, hi) */
+    const int *slotClass;
+    double **rows;
+};
+
+static void rectifyLoadPool(void *pVoid) {
+    struct loadArgs *a = (struct loadArgs *) pVoid;
+    rectifyBushFlowsInto(a->origin, a->network, a->bushes, a->flow,
+                         a->nodeFlow);
+}
+
+static void accumulateLoadPool(void *pVoid) {
+    struct loadArgs *a = (struct loadArgs *) pVoid;
+    arc_type *arcs = a->network->arcs;
+    int ij, s;
+    double f;
+    for (ij = a->lo; ij < a->hi; ij++) {
+        for (s = 0; s < a->numSlots; s++) { /* ascending origin order */
+            f = a->rows[s][ij];
+            arcs[ij].flow += f;
+            arcs[ij].classFlow[a->slotClass[s]] += f;
+        }
+    }
+}
+
+static void pooledLoadFlows(network_type *network, bushes_type *bushes) {
+    int B = thpool_num_threads(thpool);
+    int numArcs = network->numArcs, origin = 0, numSlots, s, t;
+    int last = IS_MISSING, numLoaded = 0;
+    double **rows = newMatrix(B, numArcs, double);
+    double **nodeRows = newMatrix(B, network->numNodes, double);
+    declareVector(int, slotClass, B);
+    declareVector(struct loadArgs, rectArgs, B);
+    declareVector(struct loadArgs, accArgs, B);
+
+    while (origin < network->batchSize) {
+        numSlots = 0;
+        while (numSlots < B && origin < network->batchSize) {
+            /* an inactive origin has no bush (IVES-FORK.md 18) */
+            if (network->isActive[origin] == TRUE) {
+                rectArgs[numSlots].network = network;
+                rectArgs[numSlots].bushes = bushes;
+                rectArgs[numSlots].origin = origin;
+                rectArgs[numSlots].flow = rows[numSlots];
+                rectArgs[numSlots].nodeFlow = nodeRows[numSlots];
+                slotClass[numSlots] = origin2class(network, origin);
+                numSlots++;
+            }
+            origin++;
+        }
+        if (numSlots == 0) break;
+        for (s = 0; s < numSlots; s++) {
+            thpool_add_work(thpool, rectifyLoadPool, (void *) &rectArgs[s]);
+        }
+        thpool_wait(thpool);
+        for (t = 0; t < B; t++) {
+            accArgs[t].network = network;
+            accArgs[t].numSlots = numSlots;
+            accArgs[t].slotClass = slotClass;
+            accArgs[t].rows = rows;
+            accArgs[t].lo = (int) ((long) numArcs * t / B);
+            accArgs[t].hi = (int) ((long) numArcs * (t + 1) / B);
+            thpool_add_work(thpool, accumulateLoadPool, (void *) &accArgs[t]);
+        }
+        thpool_wait(thpool);
+        last = numSlots - 1;
+        numLoaded += numSlots;
+    }
+    if (last != IS_MISSING) {
+        memcpy(bushes->flow, rows[last], numArcs * sizeof(double));
+        memcpy(bushes->nodeFlow, nodeRows[last],
+               network->numNodes * sizeof(double));
+    }
+    deleteMatrix(rows, B);
+    deleteMatrix(nodeRows, B);
+    deleteVector(slotClass);
+    deleteVector(rectArgs);
+    deleteVector(accArgs);
+    /* prove-it-fired line, like "Parallel bush init engaged" */
+    displayMessage(LOW_NOTIFICATIONS,
+                   "Pooled flow loading engaged (%d origins, %d per block)\n",
+                   numLoaded, B);
+}
+
+/* TAPB_SERIAL_LOAD (any value) forces the stock loading loop, so the two can
+ * be compared with one variable changed; <SERIAL BUSH INIT> forces it too. */
+static bool pooledLoadingEnabled(algorithmBParameters_type *parameters) {
+    return parameters->serialBushInit == FALSE
+           && getenv("TAPB_SERIAL_LOAD") == NULL;
+}
+#endif
+
 void initializeAlgorithmB(network_type *network, bushes_type **bushes,
                           algorithmBParameters_type *parameters) {
 
@@ -818,6 +941,12 @@ void initializeAlgorithmB(network_type *network, bushes_type **bushes,
          *  1. In case demand changes (warm starting)
          *  2. To get the initial arc flows correct
          */
+#if PARALLELISM
+        /* IVES FORK: pooled, same bits (IVES-FORK.md 20) */
+        if (pooledLoadingEnabled(parameters) == TRUE) {
+            pooledLoadFlows(network, *bushes);
+        } else
+#endif
         for (origin = 0; origin < network->batchSize; origin++) {
             /* IVES FORK: an inactive origin has no bush; its flow was
              * += 0.0 on every arc (IVES-FORK.md 18).  Active origins load
@@ -2363,27 +2492,70 @@ void rectifyMerge(int j, merge_type *merge, bushes_type *bushes) {
  * but with new demand.
  */
 void rectifyBushFlows(int origin, network_type *network,bushes_type *bushes) {
-    int i, j, ij, m, node;
+    rectifyBushFlowsInto(origin, network, bushes, bushes->flow,
+                         bushes->nodeFlow);
+}
+
+/*
+ * IVES FORK: rectifyBushFlowsInto -- rectifyBushFlows with the arc and node
+ * flow rows passed in, so the pooled initial loading (initializeAlgorithmB,
+ * IVES-FORK.md 20) can rectify several origins at once, each into its own
+ * row.  It is the only implementation: rectifyBushFlows above calls it with
+ * the serial scratch.  The body is upstream's, with rectifyMerge,
+ * pushBackFlowSimple and pushBackFlowMerge written out against the explicit
+ * rows -- the same operations in the same order, so the same bits.  It
+ * writes only flow[], nodeFlow[] and this origin's merges' approachFlow.
+ */
+void rectifyBushFlowsInto(int origin, network_type *network,
+                          bushes_type *bushes, double *flow,
+                          double *nodeFlow) {
+    int i, j, ij, m, node, arc;
+    double totalFlow, f;
     merge_type *merge;
 
     /* Initialize node flows with OD matrix */
     for (i = 0; i < network->numZones; i++)
-        bushes->nodeFlow[i] = network->demand[origin][i];
+        nodeFlow[i] = network->demand[origin][i];
     for (; i < network->numNodes; i++)
-        bushes->nodeFlow[i] = 0;
+        nodeFlow[i] = 0;
     for (ij = 0; ij < network->numArcs; ij++)
-        bushes->flow[ij] = 0;
+        flow[ij] = 0;
 
     /* Descending pass for flow calculations  */
     for (node = network->numNodes - 1; node > 0; node--) {
         j = bushes->bushOrder[origin][node];
-        if (isMergeNode(origin, j, bushes) == FALSE) { /* Nothing to do */
-            pushBackFlowSimple(j, origin, network, bushes);
+        if (isMergeNode(origin, j, bushes) == FALSE) {
+            /* pushBackFlowSimple */
+            ij = bushes->pred[origin][j];
+            i = network->arcs[ij].tail;
+            flow[ij] = nodeFlow[j];
+            nodeFlow[i] += nodeFlow[j];
         } else {
             m = pred2merge(bushes->pred[origin][j]);
             merge = bushes->merges[origin][m];
-            rectifyMerge(j, merge, bushes);
-            pushBackFlowMerge(merge, network, bushes);
+            /* rectifyMerge */
+            totalFlow = 0;
+            for (arc = 0; arc < merge->numApproaches; arc++) {
+                totalFlow += merge->approachFlow[arc];
+            }
+            if (totalFlow > 0) {
+                for (arc = 0; arc < merge->numApproaches; arc++) {
+                    merge->approachFlow[arc] *= nodeFlow[j] / totalFlow;
+                }
+            } else {
+                for (arc = 0; arc < merge->numApproaches; arc++) {
+                    merge->approachFlow[arc] = 0;
+                }
+                merge->approachFlow[merge->SPlink] = nodeFlow[j];
+            }
+            /* pushBackFlowMerge */
+            for (arc = 0; arc < merge->numApproaches; arc++) {
+                ij = merge->approach[arc];
+                i = network->arcs[ij].tail;
+                f = merge->approachFlow[arc];
+                flow[ij] = f;
+                nodeFlow[i] += f;
+            }
         }
     }
 
