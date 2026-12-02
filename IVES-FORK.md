@@ -19,6 +19,9 @@ every link, the seam an exempt class (HOV) will use. Section 18 skips
 result byte-identical at one thread. Section 19 is a third correctness fix: a
 guard against the bush-skip threshold freezing a run after a bad first
 iteration.
+Sections 20 and 21 speed up initialisation and leave every bit of its
+result the same: the flow loading is pooled (20), and the cold initial trees
+are built by Dijkstra wherever that provably returns Bellman-Ford's tree (21).
 
 **Base commit:** `040135a20c771fbb84766df6a97cff981fa5df4b` (upstream `master`,
 2024-09-22). **Our branch:** `ives/main`. Upstream stays as the `upstream`
@@ -1246,10 +1249,170 @@ slow a run, not freeze it, and is not caught.
 - Both guard cases run at 1 thread, where the trajectory, and so where the
   trap closes, is deterministic. Every other golden is unchanged.
 
+### 20. `src/bush.c` — pooled initial flow loading, same bits
+
+**Why.** After the bushes exist, `initializeAlgorithmB` loads demand onto
+them: for each active origin in ascending order, `rectifyBushFlows` into the
+serial scratch row, then that row added into every arc's `flow` and
+`classFlow[c]`. The loop was serial. On the Washington DC calibration solve
+(4,869 active origins × 348,445 arcs, 5 classes) it was 41.8 s of a 44.6 s
+warm initialisation — the bush file read is 2.9 s — and the same loop runs
+after a cold build.
+
+**What.** Origins go in blocks of B = the pool's thread count, in ascending
+order, inactive ones skipped (section 18). Phase 1 rectifies the block's
+origins in parallel, each into its own slot row (`rectifyBushFlowsInto`); a
+rectification writes only its rows and its own origin's merges'
+`approachFlow`, so finishing order does not matter. Phase 2 splits the arcs
+into B contiguous chunks; each arc adds the block's slot rows in ascending
+origin order, to `flow` and `classFlow[c]`. Afterwards the serial scratch is
+left holding the last active origin's rows, as the serial loop leaves it.
+The slot rows cost B × (arcs + nodes) doubles while the loop runs (DC at 16
+threads: 64 MB), freed after. It prints
+
+```
+Pooled flow loading engaged (4869 origins, 16 per block)
+```
+
+**Same bits, by construction.** Every arc receives exactly the additions the
+serial loop makes — each active origin's value, zeros included, in
+ascending origin order, into the same two accumulators. Only the order
+*across* arcs changes, and nothing sums across arcs. The rectification has
+one implementation: `rectifyBushFlows` is now a wrapper that calls
+`rectifyBushFlowsInto` with the serial scratch, and the body is upstream's
+with `rectifyMerge` and the two `pushBackFlow` calls written out against
+the explicit rows — the same operations in the same order. This holds at
+any thread count, unlike the solve (see "A note on reproducibility").
+
+**Off switch.** `TAPB_SERIAL_LOAD` (any value) or `<SERIAL BUSH INIT>`
+keeps the stock loop; the serial build never sees the pooled one.
+
+**Evidence.** Washington DC calibration solve on dev2 (16 threads,
+warm start from its 5.8 GB bush file, `<MAX ITERATIONS> 0`), cfefcfa (a6b58e0
+plus the dump hook below) against this commit's tip:
+
+| run | initialisation | whole process | load at start |
+|---|---|---|---|
+| stock loop (cfefcfa) | 44.94 s (44.3 s CPU) | 56.4 s | 2.96 |
+| pooled | **6.76 s** (38.1 s CPU) | 18.5 s | 1.33 |
+| pooled build, `TAPB_SERIAL_LOAD=1` | 43.09 s | 55.5 s | 13.9 |
+
+The init-state dumps (5,852,455,340 bytes: every arc's flows, cost and der,
+every bush's pred, order and merge flows) are `cmp`-identical across all
+three, as are the flows and origin veh-length files. The bush read itself
+(2.9 s) is unchanged; what remains is that and the rectification's CPU,
+now spread.
+
+### 21. `src/parallel_bush.c` — Dijkstra for the cold initial bush, where it gives the same tree
+
+**Why.** A cold initialisation builds one tree per origin under its
+class's costs, pooled since section 5, with `arcIndexBellmanFord` under
+Pape's deque (`<SHORTEST PATH QUEUE DISCIPLINE>`, default `DEQUE`). Pape's
+front-requeue rule is exponential in the worst case. On DC (148,987 nodes)
+a probe of 330 origins popped ~55M nodes per origin on average, 168–370×
+the node count, at 1.3–6.4 s per origin by class and 256.6 s for the worst;
+the heavy tail and the drain before each class switch (section 14) left
+most of 16 workers idle. A full stock cold initialisation of
+that network on dev2 took 41 minutes (below).
+
+**What.** `initialBushShortestPath_par` first runs a binary-heap Dijkstra
+(lazy deletion) with the same contract as `arcIndexBellmanFord`: every node
+labelled, only the origin and through nodes expanded (a zone other than the
+origin is labelled, not passed through), `backarc[j]` changed only on a
+strict improvement.
+
+**Same labels.** Both compute, for each node, the least float sum of arc
+costs, added left to right along the path, over paths through the origin
+and through nodes only. For Bellman-Ford that is its fixed point. For
+Dijkstra it holds because, with a non-negative cost c, float `a + c` is
+never below `a` and is monotone in `a` — the two properties the textbook
+proof uses.
+
+**Same tree — only where the labels determine it.** Each algorithm's final
+`backarc[j]` is *some* tight arc into j: an arc i → j with an expandable
+tail and `label[i] + c == label[j]` (for Bellman-Ford: the arc that set
+`label[j]` last; once `label[i]` reached its final value i was scanned
+again, so the arc is tight in final labels). Which tight arc it is, when
+there are several, depends on scan order. So after the Dijkstra pass every
+arc is checked: if any node other than the origin has a tight arc other
+than its `backarc`, the tree is not determined by the labels and the origin
+is rebuilt by `arcIndexBellmanFord`. Where every node has exactly one tight
+arc, every Bellman-Ford variant must return it, so the trees are the same,
+whatever the queue discipline. A negative or NaN cost met during the pass
+also hands the origin to Bellman-Ford, with one warning line, since
+Dijkstra's labels would not be shortest. The check uses the same
+expression the relaxation uses, so it sees the same doubles.
+
+Ties are not rare on the test networks, whose free-flow times are integers
+or short decimals: Barcelona sends all 97 origins to Bellman-Ford, tolled
+SiouxFalls 3-class 49 of 72, ChicagoSketch 13 of 386, and ChicagoRegional
+2-class all 3,542 — there Dijkstra is pure overhead (one extra pass per
+origin) and the build is Bellman-Ford's, as before. Without the check the
+init cases below fail on all four cold networks — the tie fallback is what
+makes this exact, not a precaution. On the DC calibration network, whose costs are
+free-flow times plus per-class distance and toll terms, all 4,869 origins
+pass the check: no tie, no fallback.
+
+After each pooled build (and a warm start's cold build of missing origins)
+it prints
+
+```
+Cold bush shortest paths: Dijkstra 4851 origins; Bellman-Ford 18 (tied tree 18, negative cost 0)
+```
+
+**Off switch.** `TAPB_COLD_SP=bf` restores Bellman-Ford for every origin
+(the line then reads `Bellman-Ford (TAPB_COLD_SP=bf)`); any value other
+than `bf` or `dijkstra` is refused. The serial build and `<SERIAL BUSH
+INIT>` keep upstream's serial loop, Bellman-Ford throughout.
+
+**Evidence.** The full comparison, on the Washington DC calibration
+network (4,869 active (origin, class) pairs, 148,987 nodes, 348,445 arcs, 5
+classes) on dev2 at 16 threads, a cold initialisation with `<STORE BUSHES>`
+and `<MAX ITERATIONS> 0`: cfefcfa (Bellman-Ford, stock loading loop, plus
+the dump hook) against this commit's tip (Dijkstra and section 20).
+
+| run | initialisation | whole process | load during |
+|---|---|---|---|
+| Bellman-Ford, stock loop (cfefcfa) | 2,472.0 s (21,177 s CPU) | 41:26 | 6–92 (other jobs) |
+| Dijkstra + pooled loading | **26.3 s** (392 s CPU) | 0:40 | 1.4–6.6 |
+
+All 4,869 origins took Dijkstra (no tie, no negative cost). The stored bush
+files (5,803,400,056 bytes, md5 `f968f8c7…`) and the init-state dumps
+(5,829,654,500 bytes, md5 `251461ab…`) are `cmp`-identical, as are the flows
+and origin veh-length files. The Bellman-Ford arm's time is inflated by
+other jobs on the box for part of its run; the probe above (mean 3.6 s per
+origin, 256.6 s worst) puts it at tens of minutes regardless.
+
+### Tests for 20 and 21
+
+`TAPB_INIT_DUMP=<file>` writes the state `initializeAlgorithmB` leaves, raw:
+per arc `flow`, `classFlow[]`, `cost`, `der`; the serial scratch rows; per
+active origin `pred[]`, `bushOrder[]`, merge count and, per merge,
+`numApproaches`, `SPlink`, `LPlink`, `approach[]`, `approachFlow[]`. A flows
+file prints six decimals; this is every bit. Unset, it does nothing. It is
+its own commit (cfefcfa) on top of a6b58e0, so a reference build with the
+hook and neither speed-up exists.
+
+`make check` gains nine kind-"init" cases (`run_check.py`): ChicagoSketch,
+Barcelona, tolled SiouxFalls 3-class and Anaheim2 (34 of 38 class-2 origins
+empty), each cold and warm from a solved bush file (cold trees have no
+merges; the warm cases exercise rectify's merge branch), plus
+ChicagoRegional 2-class cold (large). Each runs initialisation only
+(`<MAX ITERATIONS> 0`) at 4 threads, so a block holds several origins and
+the last block is partial, twice — default, and `TAPB_SERIAL_LOAD=1
+TAPB_COLD_SP=bf` — and `cmp`s the dump, the flows file and, cold, the
+stored bush file. The markers must print in the default arm and must not in
+the reference arm. Three mutants show the cases see what they claim:
+slot rows added in descending order fails 7 of the 8 quick cases; the tie
+check removed fails all 4 cold ones; the scratch rows not restored fails
+all 8. Every pre-existing golden is unchanged.
+
 ## Not upstreamed (yet)
 
 The pooled `bushSPTT`, the pooled bush init, the `SRCS`/`SOURCES` Makefile bug,
-the cost-update hoist and the wall-clock timing are all clean wins that would
+the cost-update hoist, the wall-clock timing, the pooled flow loading
+(section 20) and the tie-checked Dijkstra for the cold tree (section 21) are
+all clean wins that would
 apply to any user, and are reasonable pull requests whenever we have time to
 write them against upstream's current `develop`. The cycle fix (section 10) is
 the one upstream most needs — they have hit this class of bug twice — but it
